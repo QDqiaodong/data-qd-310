@@ -75,6 +75,64 @@ else:
 
 The receiver must never roll back bytes it has already accepted. Because a version switch is reported as `reason == 'version'`, the caller can distinguish "bytes are stuck" from "the object changed underneath us" without comparing digests itself.
 
+## Shared backup work across foreground processes
+
+When several foreground processes on one host query the same small object, the backup replica only has to do that work once. `Reader.get_group(path, group=..., hedge_after=..., timeout=...)` hedges the primary exactly like `get`, but the backup branch is handed to a loopback **backup group** for that host instead of this reader performing it.
+
+### Owning the group
+
+`BackupGroup(backup, slots=1)` is a context manager. Entering it starts the group's control server (**the host process is the one that runs the group**, so it must stay up while foregrounds use it — readers restarting does not stop it):
+
+```python
+from hedged_read import BackupGroup
+
+with BackupGroup(('127.0.0.1', backup_port), slots=1) as group:
+    address = group.address          # (host, port), pass to every foreground
+    ...                              # run foreground processes here
+```
+
+`backup` is the trusted backup endpoint as a `(host, port)` pair. `slots` is an integer from 1 to 4 (bools are rejected) and bounds the actual backup GETs the group will have in flight. `group.address` is the loopback address foregrounds pass to `get_group`; every foreground that shares a backup replica uses the same address. When the context exits, the group stops its own works, waits for their stop confirmations and shuts down.
+
+Each acceptance scenario gives the group exactly one trusted backup. All backup work counted against a slot must go through it.
+
+### Calling it
+
+`Reader.get_group(path, *, group, hedge_after, timeout)`:
+
+- `group` is the running group's `address`; the reader's own `backup` must point at the same trusted service.
+- `path` is a `/`-prefixed request target of 1–256 visible ASCII characters; each exact string is its own small object.
+- `hedge_after` and `timeout` are finite seconds with `0 <= hedge_after < timeout <= 30` (bools rejected).
+- Invalid input raises `ValueError` before any HTTP request is made.
+
+The primary is read with this instance's primary replica and primary slot limit, from the call's own deadline. The backup branch joins the group when the primary fails early or when the hedge delay passes. Any branch that returns a complete HTTP 200 of at most 1 MiB before the caller's deadline wins as `Response('primary', body)` or `Response('backup', body)`. A backup failure never cancels a primary read that may still succeed. If the deadline passes first, the call raises `TimeoutError`. If both branches fail, it raises `ReadFailed`; when the backup branch was denied capacity and the primary failed, it raises `BackupCapacity` (a `ReadFailed` subclass imported from `hedged_read`).
+
+### Work identity, capacity and lost foregrounds
+
+The group identifies a round of work by `path`. While a round is serving, other calls for the same path join it and receive exactly that round's complete body; joining never takes a second slot, even when slots are full. A different path that cannot get a slot has its backup branch rejected immediately (`BackupCapacity(reason='capacity')`) — no queue and no backup GET. A round of joined same-path calls starts one actual backup GET; no caller leaving starts a second one for that round.
+
+A completed body is only given to the calls already joined to its round. Once handed out, the round is gone; the next call for that path starts fresh work with fresh bytes and never uses the old body as a cache.
+
+Every actual GET carries an `X-Backup-Work` header uniquely identifying that work (1–64 letters, digits, `_` or `-`) and is a single GET on the original `path`. The trusted backup only writes its final HTTP response after that work exits; it also offers `POST /_backup_stop/<work ID>`, which is repeatable and answers `204` only once that work has exited and can never start again. The control request starts no object read, is not an actual GET and takes no work slot.
+
+Leaving — a caller succeeding, reaching its deadline, or its process being terminated — never frees a slot for work that may still be running. A slot is reusable only after the work delivered its complete body, or after the backup confirmed with `204` that the work exited; if the group cannot confirm that, it keeps counting the slot. A call that reached a primary result, timed out, or died does not revoke another waiting call's claim, and the group never lets a caller's own deadline end work that another caller still waits on.
+
+A round makes at most two actual backup GETs, never in parallel. If every joined caller leaves while the work could still deliver, the group asks the backup to stop that work and starts one replacement only once the stop is confirmed and only while a caller still waits. Success guarantees after repeated caller exits, and recovery from the group host itself failing or from the backup losing its cooperative interface, are out of scope; the concurrency and work-identity rules above still hold.
+
+### Capacity snapshot
+
+`group.status()` returns a dictionary:
+
+- `waiters` — `path` to the number of joined foreground calls still waiting on that path's round.
+- `capacity_denials` — total backup branches this group has rejected for capacity since the context was entered.
+
+Status may change as calls progress; it is a snapshot for local checks and deliberately does not expose which internal work owns a slot.
+
+### Local check (the acceptance shape)
+
+With `slots=1`, read `/report` from one foreground while the backup holds its actual work; read it again from a second foreground. Each primary answers 503. Watch `group.status()` until both have joined, then check that only one actual `/report` work started before releasing the backup. Both foregrounds receive the same complete backup body. A third read after the backup changes its bytes must read the new bytes.
+
+Then, with two foregrounds joined on `/report`, kill the first while its work is still running (even if a stop request has arrived but cannot be confirmed yet). Reading `/audit` must raise `BackupCapacity` and the backup must start no `/audit` work. Pause `/health`'s primary: its backup branch is denied by the same full slot, then let the healthy primary answer and get the primary result. Let the original work finish (or let a real stop succeed and the replacement run); the surviving `/report` foreground still receives its correct body. At most two actual `/report` GETs happen in that round, tracked from work start to exit with peak overlap 1. Reading `/audit` again now finds its own bytes on the backup.
+
 ## Run locally
 
 Python 3.9+ and its standard library. Two real loopback replicas use synthetic response bytes. A synchronization event keeps the healthy primary busy until the backup response wins.
@@ -86,6 +144,8 @@ python3 -m venv .venv
 .venv/bin/python -B demo.py
 .venv/bin/python -B range_demo.py
 ```
+
+`test_group.py` runs the multi-process acceptance scenarios above: the group lives in the test process and each foreground is a separate `python -B group_worker.py` process.
 
 Expected demonstration output
 
